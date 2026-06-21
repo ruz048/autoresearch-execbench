@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.py[oc]
+
+# Results + logs (untracked, like autoresearch)
+results.tsv
+run.log
+main_*.log
+*.log
