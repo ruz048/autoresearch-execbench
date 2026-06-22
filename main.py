@@ -195,23 +195,27 @@ async def run_bench(task_dir, gpu, run_timeout):
     return sol, rt, correct, True
 
 
-def append_result(commit, sol, rt, status, desc):
-    if not RESULTS_TSV.exists():
-        RESULTS_TSV.write_text("commit\tsol_pct\truntime_ms\tstatus\tdescription\n")
+def results_path(task):
+    return REPO / f"results_{task}.tsv"
+
+
+def append_result(results_tsv: Path, commit, sol, rt, status, desc):
+    if not results_tsv.exists():
+        results_tsv.write_text("commit\tsol_pct\truntime_ms\tstatus\tdescription\n")
     sol_s = f"{sol:.2f}" if sol is not None else "0.00"
     rt_s = f"{rt:.4f}" if rt else "0.0"
-    with RESULTS_TSV.open("a") as f:
+    with results_tsv.open("a") as f:
         f.write(f"{commit}\t{sol_s}\t{rt_s}\t{status}\t{desc}\n")
 
 
-def results_history(n=12):
-    if not RESULTS_TSV.exists():
+def results_history(results_tsv: Path, n=12):
+    if not results_tsv.exists():
         return "(none yet)"
-    rows = RESULTS_TSV.read_text().splitlines()[1:]
+    rows = results_tsv.read_text().splitlines()[1:]
     return "\n".join(rows[-n:]) if rows else "(none yet)"
 
 
-def setup_run(task, tag, editable: Path):
+def setup_task(task, tag, editable: Path, base_branch: str, results_tsv: Path):
     if not editable.exists():
         print(f"!! task '{task}' has no solution at {editable}")
         sys.exit(1)
@@ -223,13 +227,15 @@ def setup_run(task, tag, editable: Path):
     if git("branch", "--list", branch):
         print(f"!! branch {branch} already exists — pick a different --tag.")
         sys.exit(1)
-    # commit any pending state so reverts are clean, then branch
+    # Start each task from a clean base branch (e.g. master), committing any
+    # pending state first so reverts are clean.
     git("add", "-A")
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=REPO).returncode != 0:
-        git("commit", "-m", f"pre-run snapshot for {branch}")
+        git("commit", "-m", f"pre-run snapshot before {branch}")
+    git("checkout", base_branch)
     git("checkout", "-b", branch)
     print(f"   branch {branch} @ {head_short()} ready")
-    RESULTS_TSV.write_text("commit\tsol_pct\truntime_ms\tstatus\tdescription\n")
+    results_tsv.write_text("commit\tsol_pct\truntime_ms\tstatus\tdescription\n")
 
 
 # ---------------------------------------------------------------------------
@@ -262,15 +268,16 @@ async def propose_edit(client, task, best, history):
 # Main loop
 # ---------------------------------------------------------------------------
 
-async def run(args):
-    task_dir = REPO / "tasks" / args.task
+async def run_task(task, args, base_branch):
+    task_dir = REPO / "tasks" / task
     editable = task_dir / "solution.py"
+    results_tsv = results_path(task)
 
     options = ClaudeAgentOptions(
         cwd=str(REPO),
         model=args.model,
         system_prompt={"type": "preset", "preset": "claude_code",
-                       "append": SYSTEM_APPEND_TMPL.format(editable=editable, task=args.task)},
+                       "append": SYSTEM_APPEND_TMPL.format(editable=editable, task=task)},
         allowed_tools=["Read", "Edit", "Grep", "Glob"],
         can_use_tool=make_guard(editable),
         permission_mode="default",
@@ -278,27 +285,22 @@ async def run(args):
         setting_sources=["project"],
     )
 
-    print(f"Repo:        {REPO}")
-    print(f"Task:        {args.task}   (editable: {editable.relative_to(REPO)})")
-    print(f"Model:       {args.model}")
-    print(f"Experiments: {args.experiments}   GPU: {args.gpu}   run-timeout: {args.run_timeout}s")
-    print("=" * 70)
-
+    print(f"\n{'#'*70}\n# TASK: {task}   (editable: {editable.relative_to(REPO)})\n{'#'*70}")
     if not args.no_setup:
-        print("\n### SETUP ###")
-        setup_run(args.task, args.tag, editable)
+        setup_task(task, args.tag, editable, base_branch, results_tsv)
 
     best_sol = None
     keep_commit = head_short()
+    stale = 0  # consecutive experiments with no improvement (for --patience)
 
     async with ClaudeSDKClient(options=options) as client:
         for n in range(1, args.experiments + 1):
-            print(f"\n### EXPERIMENT {n}/{args.experiments} ###")
+            print(f"\n### [{task}] EXPERIMENT {n}/{args.experiments} ###")
 
             if n == 1 and not args.no_setup:
                 desc, commit = "baseline", keep_commit
             else:
-                desc = await propose_edit(client, args.task, best_sol, results_history())
+                desc = await propose_edit(client, task, best_sol, results_history(results_tsv))
                 if not file_changed(editable):
                     print("   ⚠️  agent did not modify solution.py — skipping.")
                     continue
@@ -321,23 +323,52 @@ async def run(args):
             if status in ("crash", "reject", "discard") and commit != keep_commit:
                 git("reset", "--hard", keep_commit)
             if status == "keep":
-                best_sol, keep_commit = sol, commit
+                best_sol, keep_commit, stale = sol, commit, 0
+            elif n > 1:
+                stale += 1
 
-            append_result(commit, sol, rt, status, desc)
+            append_result(results_tsv, commit, sol, rt, status, desc)
             best_s = f"{best_sol:.2f}" if best_sol else "n/a"
             sol_s = f"{sol:.2f}" if sol is not None else "CRASH"
             note = "" if correct or not ran_ok else " (INCORRECT)"
             print(f"   → {status.upper()}: sol_pct={sol_s}{note} (best={best_s})")
 
+            if args.patience and stale >= args.patience:
+                print(f"   ⏹  no improvement for {args.patience} experiments — early stop.")
+                break
+
+    print(f"\n[{task}] done. Best sol_pct: {best_sol if best_sol else 'n/a'}  ->  {results_tsv.name}")
+    return task, best_sol
+
+
+async def run(args):
+    base_branch = git("rev-parse", "--abbrev-ref", "HEAD") if not args.no_setup else None
+    print(f"Repo:        {REPO}")
+    print(f"Tasks:       {', '.join(args.task)}")
+    print(f"Model:       {args.model}")
+    print(f"Experiments: {args.experiments}/task   GPU: {args.gpu}   "
+          f"patience: {args.patience or 'off'}   run-timeout: {args.run_timeout}s")
+    print(f"Base branch: {base_branch}")
+    print("=" * 70)
+
+    summary = []
+    for task in args.task:
+        summary.append(await run_task(task, args, base_branch))
+
     print("\n" + "=" * 70)
-    print(f"Done. Best sol_pct: {best_sol if best_sol else 'n/a'}. See results.tsv and `git log`.")
+    print("ALL TASKS DONE:")
+    for task, best in summary:
+        print(f"  {task:16s} best sol_pct = {best if best else 'n/a'}")
 
 
 def main():
     default_tag = datetime.datetime.now().strftime("%b%d-%H%M%S").lower()
     p = argparse.ArgumentParser(description="Autonomous kernel-optimization loop via Claude Agent SDK")
-    p.add_argument("--task", required=True, help="task name under tasks/ (e.g. softmax, layernorm)")
-    p.add_argument("--experiments", type=int, default=40, help="number of experiments to run")
+    p.add_argument("--task", required=True, nargs="+",
+                   help="one or more task names under tasks/ (run sequentially), e.g. softmax layernorm")
+    p.add_argument("--experiments", type=int, default=40, help="max experiments per task")
+    p.add_argument("--patience", type=int, default=0,
+                   help="early-stop a task after N experiments with no improvement (0 = off)")
     p.add_argument("--tag", default=default_tag, help="run tag -> branch execbench/<task>-<tag>")
     p.add_argument("--model", default="claude-opus-4-8", help="model id for the agent")
     p.add_argument("--gpu", default=None, help="CUDA_VISIBLE_DEVICES for the benchmark (e.g. 1)")

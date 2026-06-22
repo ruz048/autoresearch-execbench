@@ -4,6 +4,7 @@ __pycache__/
 
 # Results + logs (untracked, like autoresearch)
 results.tsv
+results_*.tsv
 run.log
 main_*.log
 *.log
